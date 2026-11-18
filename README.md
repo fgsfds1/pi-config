@@ -36,6 +36,34 @@ clone, then push.
 > the remote when the remote has moved, wiping uncommitted edits. Run
 > `/sync-up` first if you have unsaved changes.
 
+## Prompt policy
+
+`policy/*.md` files are injected into the system prompt by
+`extensions/policy.ts`, so agent policy lives in this repo instead of a
+machine-local `~/.pi/agent/AGENTS.md`: every device that has the package
+installed gets the same rules, and they are versioned and reviewed like code.
+
+Each file becomes its own section — `policy/local-packages.md` renders as
+`<policy_local_packages>`, `policy/working-style.md` as `<policy_working_style>`.
+One topic per file is the intended shape. Real sections are used rather than a
+string rewrite of the whole prompt, so other extensions' prompt sections stay
+intact and only changed sections become transcript deltas.
+
+| Aspect | Behavior |
+|---|---|
+| Discovery | `policy/*.md`, sorted; names starting with `.` or `_` are skipped (drafts, notes) |
+| Reload | a file is re-read only when its mtime/size changed, so an edit takes effect on the next message — no `/reload` |
+| Position | after pi's built-in sections (`tools`, `rules`, `project_context`, `cwd`) |
+| Size limit | files over 32 KB are skipped with a warning — they ride in every session's context |
+| Command | `/policy` — prints the resolved directory, each file → section name, byte counts, problems |
+
+The policy directory is resolved in this order: `PI_POLICY_DIR` → `policy/` next
+to the extension file → `~/.pi/agent/git/github.com/fgsfds1/pi-config/policy` →
+`~/.pi/agent/policy`. `PI_POLICY=0` disables injection for one process.
+
+> **Don't duplicate:** an agent-directory `AGENTS.md`/`APPEND_SYSTEM.md` and this
+> policy are both loaded — the same rule written in both is paid for twice.
+
 ## Web Search & Extract
 
 `web_search` / `web_extract` are provided by a single extension
@@ -106,5 +134,7 @@ The `.gitignore` guards against committing them by accident.
   - `subagent.ts` — delegate tasks to subagents (single / parallel / chain)
   - `subprocess.ts` — run subprocesses sync/async with status checks
   - `sync.ts` — `/sync` and `/sync-up` commands (this file)
+  - `policy.ts` — injects `policy/*.md` into the system prompt + `/policy` command
+- `policy/` — agent policy files injected by `extensions/policy.ts`
 - `prompts/` — prompt templates (`.md` → `/name` commands)
 - `skills/` — agent skills
