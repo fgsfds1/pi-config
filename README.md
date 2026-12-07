@@ -112,6 +112,52 @@ Authorization header (the old `PI_FIRECRAWL_API_KEY` is removed).
   deployment that is the point; `PI_FIRECRAWL_DISABLE` and
   `backend: "local"` are the opt-outs.
 
+## Work-time footer
+
+`extensions/work-time.ts` adds three live timings to pi's footer, right-aligned
+on the stats line immediately to the left of the model/thinking name, refreshed
+once a second while pi works:
+
+```
+~/project (main)
+↑12.3k ↓4.5k R98k W1.2k $0.042 12.3%/128k          work 1m 12s · turn 18s · tools 42%  anthropic/claude-opus • high
+```
+
+| Field | Meaning |
+|---|---|
+| **work** | Overall work time — cumulative time pi has spent actively working this session. Pauses when the agent stops (turn end) or blocks on a user prompt (permission / question). |
+| **turn** | Time since the last turn — resets at the start of each agent run (a new user message that kicks off a run), counts up while the agent works, freezes at turn end. The wall-clock duration of the current (or last) work cycle. A user action that doesn't start a run (extension command, `!` bash, `/tree`) doesn't reset it. |
+| **tools** | Share of work time spent actually executing tools — measured from `tool_execution_start` → `tool_execution_end` spans (not the "Thinking…" gap between a tool finishing and the next model stream), as a percentage of overall work time. |
+
+Background tasks (`subprocess` / `subagent`) run outside the agent loop and are
+never counted. `/work-time` prints the current numbers; `/work-time reset` zeroes
+them.
+
+**Persistence:** the cumulative counters are saved to the session via
+`pi.appendEntry()` at each `agent_settled` and restored on `session_start` /
+`session_tree`, so a reload or resume within the same session does not lose them.
+A brand-new session starts at zero. No configuration; timings are per-session.
+
+**Layout note:** this extension replaces pi's built-in footer (`ctx.ui.setFooter`)
+and rebuilds the stats line from the same sources pi uses (`sessionManager`,
+`getContextUsage()`, `model`). On a wide terminal everything fits; on a narrow one
+the work-time segment is dropped first so the model name and thinking level
+survive (only then is the model truncated, as pi's own footer does). pi's
+auto-compact `(auto)` tag, subscription `(sub)` suffix and experimental `xp`
+badge are not reachable from an extension and are omitted. If pi changes its
+footer layout, update `renderFooter()` in the extension to match.
+
+**Method:** pi wraps one user message in an agent run (`agent_start` …
+`agent_settled`) that may span several turns of model + tool calls. Work time is
+the wall-clock span of that loop minus any user-prompt wait. Tool time is
+measured directly from tool-execution spans — the first `tool_execution_start`
+of a batch to the last `tool_execution_end`, bracketed per parallel batch — so it
+counts only time tools ran, not the request-prep / time-to-first-token gaps
+around them (an earlier `work − model` derivation wrongly counted the
+"Thinking…" gap after a tool call as tool time). Model time (sum of assistant
+stream durations, `message_start` → `message_end`) is tracked for the
+`/work-time` readout only; the tool percentage no longer depends on it.
+
 ## Per-device files (not synced)
 
 These live in `~/.pi/agent/` and are intentionally **not** in this repo —
@@ -135,6 +181,7 @@ The `.gitignore` guards against committing them by accident.
   - `subprocess.ts` — run subprocesses sync/async with status checks
   - `sync.ts` — `/sync` and `/sync-up` commands (this file)
   - `policy.ts` — injects `policy/*.md` into the system prompt + `/policy` command
+  - `work-time.ts` — live work / turn / tool-time timers in the footer + `/work-time` command
 - `policy/` — agent policy files injected by `extensions/policy.ts`
 - `prompts/` — prompt templates (`.md` → `/name` commands)
 - `skills/` — agent skills
