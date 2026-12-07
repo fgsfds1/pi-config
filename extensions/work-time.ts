@@ -14,7 +14,10 @@
  *   work   — overall work time: cumulative time pi has spent actively working
  *            this session. Pauses when the agent stops (turn end / settled) or
  *            blocks on a user prompt (permission / question). Background tasks
- *            (subprocess / subagent) run outside the agent loop, never counted.
+ *            (subprocess_spawn etc.) run outside the agent loop, never counted.
+ *            A subagent tool call is synchronous: the child's wall-clock counts
+ *            as work, and its real tool time is credited from the timing the
+ *            subagent extension reports on the tool result (see tools below).
  *   turn   — time since the last turn: resets at the start of each agent run
  *            (a new user message that kicks off a run), counts up while the agent
  *            works, freezes at turn end. Wall-clock duration of the current (or,
@@ -23,7 +26,9 @@
  *   tools  — share of work time spent actually executing tools, measured from
  *            tool_execution_start → tool_execution_end wall-clock spans (never
  *            the "Thinking..." gap between a tool finishing and the next model
- *            stream), as a percentage of overall work time.
+ *            stream), as a percentage of overall work time. The subagent tool is
+ *            the exception: the child's reported tool time is credited instead of
+ *            the wall-clock span, so a whole subagent isn't counted as tool time.
  *
  * Persistence: the cumulative counters (overall work, model, last cycle) are
  * saved to the session via pi.appendEntry() at each agent_settled and restored
@@ -36,7 +41,10 @@
  * span of that loop, minus any user-prompt wait. Tool time is measured directly
  * from tool-execution spans (first tool_execution_start of a batch to the last
  * tool_execution_end), bracketed per parallel batch — so it counts only time
- * tools ran, not the request-prep / time-to-first-token gaps around them.
+ * tools ran, not the request-prep / time-to-first-token gaps around them. The
+ * subagent tool is credited the child's reported tool time (the subagent
+ * extension sums the child's tool durations and reports them via the tool
+ * result's details.timing) rather than the subagent's wall-clock span.
  * Model time (sum of assistant stream durations) is tracked for the /work-time
  * readout only; the tool percentage no longer depends on it. (An earlier version
  * derived tool time as work − model, which wrongly counted the "Thinking..."
@@ -200,6 +208,8 @@ export default function workTimeExtension(pi: ExtensionAPI) {
   let footerTui: TUI | undefined;
   let timer: ReturnType<typeof setInterval> | null = null;
   let assistantStepStart: number | undefined;
+  // Wall-clock start of the current subagent tool call, to bound its tool time.
+  let subagentSpanStart: number | undefined;
 
   const t: Timers = {
     overallMs: 0,
@@ -544,6 +554,7 @@ export default function workTimeExtension(pi: ExtensionAPI) {
     t.toolPauseStart = undefined;
     t.pausedForPrompt = false;
     assistantStepStart = undefined;
+    subagentSpanStart = undefined;
     persist();
     refresh();
   });
@@ -599,12 +610,38 @@ export default function workTimeExtension(pi: ExtensionAPI) {
   // batch: first tool_execution_start opens the span, the last tool_execution_end
   // closes it. This counts ONLY time tools ran — never the "Thinking..." gap
   // between a tool finishing and the next model stream starting.
-  pi.on("tool_execution_start", async () => {
+  //
+  // Exception: the `subagent` tool. A subagent runs as a separate child process,
+  // so its wall-clock span would count the *whole* subagent as tool time. The
+  // subagent extension reports the child's real tool time via the tool result's
+  // details.timing; we credit that instead and skip the wall-clock span. (The
+  // subagent's wall-clock still runs the work clock, so its time lands in "work".)
+  pi.on("tool_execution_start", async (event) => {
+    if (event.toolName === "subagent") {
+      // Track the call's wall-clock so we can bound the tool time it reports.
+      subagentSpanStart = now();
+      return;
+    }
     if (t.activeTools === 0) t.toolWaitStart = now();
     t.activeTools++;
   });
 
-  pi.on("tool_execution_end", async () => {
+  pi.on("tool_execution_end", async (event) => {
+    if (event.toolName === "subagent") {
+      const span =
+        subagentSpanStart !== undefined ? now() - subagentSpanStart : undefined;
+      subagentSpanStart = undefined;
+      const timing = event.result?.details?.timing;
+      if (timing && Number.isFinite(timing.toolMs) && timing.toolMs >= 0) {
+        // In parallel mode several children report tool time concurrently, so the
+        // sum can exceed how long the call actually took; bound it to the span.
+        t.segToolMs +=
+          span !== undefined && span > 0
+            ? Math.min(timing.toolMs, span)
+            : timing.toolMs;
+      }
+      return;
+    }
     if (t.activeTools === 0) return; // stray end, ignore
     t.activeTools--;
     if (t.activeTools === 0 && t.toolWaitStart !== undefined) {

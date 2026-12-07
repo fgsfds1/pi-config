@@ -127,11 +127,18 @@ once a second while pi works:
 |---|---|
 | **work** | Overall work time — cumulative time pi has spent actively working this session. Pauses when the agent stops (turn end) or blocks on a user prompt (permission / question). |
 | **turn** | Time since the last turn — resets at the start of each agent run (a new user message that kicks off a run), counts up while the agent works, freezes at turn end. The wall-clock duration of the current (or last) work cycle. A user action that doesn't start a run (extension command, `!` bash, `/tree`) doesn't reset it. |
-| **tools** | Share of work time spent actually executing tools — measured from `tool_execution_start` → `tool_execution_end` spans (not the "Thinking…" gap between a tool finishing and the next model stream), as a percentage of overall work time. |
+| **tools** | Share of work time spent actually executing tools — measured from `tool_execution_start` → `tool_execution_end` spans (not the "Thinking…" gap between a tool finishing and the next model stream), as a percentage of overall work time. The `subagent` tool is the exception: the child's reported tool time is credited instead of the wall-clock span, so a whole subagent isn't counted as tool time. |
 
-Background tasks (`subprocess` / `subagent`) run outside the agent loop and are
-never counted. `/work-time` prints the current numbers; `/work-time reset` zeroes
-them.
+Background tasks (`subprocess_spawn` etc.) run outside the agent loop and are
+never counted. A `subagent` tool call is synchronous: the child's wall-clock
+lands in **work**, and the `subagent` extension reports the child's real tool
+time (summed from its tool durations) on the tool result, which this extension
+credits to **tools** — so a long subagent no longer inflates the tool percentage.
+In **parallel** mode the children's tool times are summed and then bounded to the
+wall-clock the call actually took; a **nested** subagent (one that spawns its own)
+still counts the grandchild's whole wall-clock as tool time, since only one level
+of reporting is absorbed. `/work-time` prints the current numbers;
+`/work-time reset` zeroes them.
 
 **Persistence:** the cumulative counters are saved to the session via
 `pi.appendEntry()` at each `agent_settled` and restored on `session_start` /

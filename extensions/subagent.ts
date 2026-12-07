@@ -373,11 +373,32 @@ interface SingleResult {
   step?: number;
   /** True while the agent process is still running (exitCode not final). */
   running: boolean;
+  /** Child's active run time (agent_start → agent_settled), ms. */
+  workMs: number;
+  /** Child's tool-execution time (sum of tool durations), ms. */
+  toolMs: number;
 }
 
 interface SubagentDetails {
   mode: "single" | "parallel" | "chain";
   results: SingleResult[];
+  /**
+   * Aggregated child timing. The work-time extension reads this off the tool
+   * result (tool_execution_end → result.details.timing) so subagent time is
+   * credited as work/tool time instead of the whole subagent counting as tool
+   * time. workMs is informational; toolMs is what work-time absorbs.
+   */
+  timing?: { workMs: number; toolMs: number };
+}
+
+function sumTiming(results: SingleResult[]): { workMs: number; toolMs: number } {
+  let workMs = 0;
+  let toolMs = 0;
+  for (const r of results) {
+    workMs += r.workMs;
+    toolMs += r.toolMs;
+  }
+  return { workMs, toolMs };
 }
 
 function getFinalOutput(messages: Message[]): string {
@@ -508,6 +529,8 @@ async function runSingleAgent(
       },
       step,
       running: false,
+      workMs: 0,
+      toolMs: 0,
     };
   }
 
@@ -541,6 +564,8 @@ async function runSingleAgent(
     },
     model,
     step,
+    workMs: 0,
+    toolMs: 0,
   };
 
   const emitUpdate = () => {
@@ -575,6 +600,8 @@ async function runSingleAgent(
 
     args.push(`Task: ${task}`);
     let wasAborted = false;
+    // Timestamp of the child's latest agent_start, for measuring its run time.
+    let agentStartTs: number | undefined;
 
     const exitCode = await new Promise<number>((resolve) => {
       const invocation = getPiInvocation(args);
@@ -640,6 +667,22 @@ async function runSingleAgent(
         if (evt.type === "tool_result_end" && evt.message) {
           currentResult.messages.push(evt.message as Message);
           emitUpdate();
+        }
+
+        // Track the child's run time and tool time so the work-time extension in
+        // the parent session can absorb them (see extensions/work-time.ts).
+        if (evt.type === "agent_start") {
+          // A retry within one run re-fires agent_start; keep the first stamp so
+          // the whole run is measured, not just the last attempt.
+          if (agentStartTs === undefined) agentStartTs = performance.now();
+        } else if (evt.type === "agent_settled") {
+          if (agentStartTs !== undefined) {
+            currentResult.workMs += performance.now() - agentStartTs;
+            agentStartTs = undefined;
+          }
+        } else if (evt.type === "tool_execution_end") {
+          const dm = (evt as { durationMs?: unknown }).durationMs;
+          if (typeof dm === "number") currentResult.toolMs += dm;
         }
       };
 
@@ -774,6 +817,9 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "subagent",
     label: "Subagent",
+    // Run sequentially: a subagent must never share a parallel tool batch, or
+    // work-time.ts's bracket exclusion for it would leak (see extensions/work-time.ts).
+    executionMode: "sequential",
     description:
       "Delegate tasks to specialized subagents with isolated context. " +
       "Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous}). " +
@@ -843,6 +889,7 @@ export default function (pi: ExtensionAPI) {
         (results: SingleResult[]): SubagentDetails => ({
           mode,
           results,
+          timing: sumTiming(results),
         });
 
       if (modeCount !== 1) {
@@ -956,6 +1003,8 @@ export default function (pi: ExtensionAPI) {
               contextTokens: 0,
               turns: 0,
             },
+            workMs: 0,
+            toolMs: 0,
           };
         }
 
